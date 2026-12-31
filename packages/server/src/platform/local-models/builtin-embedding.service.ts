@@ -460,7 +460,7 @@ export class BuiltinEmbeddingService {
               stdio: ["ignore", "pipe", "pipe"],
               windowsHide: true,
             })
-          : spawn(runtime.serverPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+          : spawn(runtime.serverPath, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       const remember = (chunk: Buffer) => {
         for (const line of chunk.toString("utf8").split(/\r?\n/u)) {
           if (line.trim()) this.recentOutput.push(line.trim());

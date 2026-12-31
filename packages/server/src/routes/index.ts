@@ -1,5 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { chatsRoutes } from "./chats.routes.js";
+import { createConnectionsStorage } from "../services/storage/connections.storage.js";
+import { registerKeepverseMenuProxy } from "../services/game/ext/keepverse-menu-proxy.service.js";
 import { startSummaryVectorAutosave } from "../services/generation/summary-vector-autosave.js";
 import { chatInsightsRoutes } from "./chat-insights.routes.js";
 import { advancedMemoryRoutes } from "./advanced-memory.routes.js";
@@ -87,8 +89,71 @@ import { multiplayerRoutes } from "./multiplayer.routes.js";
 import { MultiplayerService, type MultiplayerGameRuntime } from "../services/multiplayer/service.js";
 import { loadMultiplayerTlsOptions, multiplayerAvailable } from "../config/runtime-config.js";
 import { getHostCapabilities } from "../platform/host.js";
+import { scheduleRestart } from "../platform/server-restart.js";
+import { isLocalRequest, safeEqualHeader } from "../services/game/god-auth.js";
 
 export async function registerRoutes(app: FastifyInstance) {
+  // Dynamic Story Studio, 2026-12-19. Identify the local library before Studio sends a game seed.
+  // ADR-0064 rewire: only the LLM-facing studio-game surface is restored on the clean
+  // upstream base (model status + retire); registerStudioGod and all game/FSM routes
+  // stay out of the fork — deterministic behaviour lives in Keepverse.
+  if (process.env.DSS_GAME_INSTANCE) {
+    app.get("/api/studio-game/model-status", async () => {
+      const store = createConnectionsStorage(app.db);
+      const disabled: Record<string, string> = {};
+      for (const row of await store.list()) {
+        const reason = await store.unavailableReason(row.id);
+        if (reason) disabled[row.id] = reason.reason;
+      }
+      const id = async (value: Promise<{ id: string } | null>) => (await value.catch(() => null))?.id ?? null;
+      return {
+        disabled,
+        main: await id(store.getDefault()),
+        agents: await id(store.getDefaultForAgents()),
+        image: await id(store.getDefaultForImageGeneration()),
+        video: await id(store.getDefaultForVideoGeneration()),
+        audio: await id(store.getDefaultForAudioGeneration()),
+        busy:
+          app.getDecorator<Map<string, unknown>>("activeGenerations").size > 0 ||
+          (app.hasDecorator("activeAgentRuns") && app.getDecorator<Map<string, unknown>>("activeAgentRuns").size > 0),
+      };
+    });
+    let retiring = false;
+    app.post("/api/studio-game/retire", async (req, reply) => {
+      if (
+        !process.env.DSS_RETIRE_KEY ||
+        !safeEqualHeader(req.headers["x-dss-restart"], process.env.DSS_RETIRE_KEY) ||
+        // Same loopback rule as the operator routes, so an unset PORT cannot make this route
+        // unreachable while the server is listening on getPort(). docs/god-mode/08 D2.
+        !isLocalRequest(req.headers as Record<string, unknown>)
+      ) {
+        return reply.code(403).send();
+      }
+      const generations = app.getDecorator<Map<string, unknown>>("activeGenerations");
+      if (retiring || generations.size) return reply.code(409).send();
+      retiring = true;
+      scheduleRestart(0);
+      return reply.code(202).send();
+    });
+    app.addHook("onRequest", async (req, reply) => {
+      if (retiring && req.method !== "GET") return reply.code(503).send({ error: "Phòng đang cập nhật." });
+    });
+    app.get("/api/studio-game", async () => ({
+      instance: process.env.DSS_GAME_INSTANCE,
+      build: process.env.DSS_BUILD,
+      home: process.env.DSS_GAME_HOME,
+      studioCampaign: !!process.env.DSS_STUDIO_CAMPAIGN,
+      studioGod: !!(process.env.DSS_STUDIO_GOD || process.env.DSS_STUDIO_CAMPAIGN),
+      studioProject: process.env.DSS_STUDIO_PROJECT || null,
+      wfeEditor: !!process.env.DSS_GOD_KEY,
+    }));
+  } else {
+    // The shared client checks for Studio on startup, even in standalone Game Mode.
+    app.get("/api/studio-game", async (_req, reply) => reply.code(204).send());
+  }
+  // Dynamic Story Studio, 2026-12-30. Keepverse character menu must be same-origin:
+  // game-fork routes sit under /api/game, while the Keepverse embed fetches /api/studio.
+  registerKeepverseMenuProxy(app);
   // Sibling routes must see the same in-flight generations as the generation plugin.
   if (!app.hasDecorator("activeGenerations")) app.decorate("activeGenerations", new Map());
   if (!app.hasDecorator("activeAgentRuns")) app.decorate("activeAgentRuns", new Map());

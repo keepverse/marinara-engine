@@ -263,6 +263,84 @@ function rememberEndpointRefusedToolHistory(baseUrl: string, model: string): voi
   rememberRefusal(refusedToolHistories, `${baseUrl}\n${model}`, REFUSED_TOOL_HISTORY_MAX);
 }
 
+/** Local/custom endpoints that refused a native tools schema, so later requests use the textual tool protocol. */
+const textualToolEndpoints = new Map<string, number>();
+const TEXTUAL_TOOL_ENDPOINT_TTL_MS = 60 * 60 * 1000;
+const TEXTUAL_TOOL_ENDPOINT_MAX = 256;
+
+function endpointUsesTextualTools(baseUrl: string, model: string | undefined): boolean {
+  return recentlyRefused(textualToolEndpoints, `${baseUrl}\n${model ?? ""}`, TEXTUAL_TOOL_ENDPOINT_TTL_MS);
+}
+
+function rememberEndpointUsesTextualTools(baseUrl: string, model: string | undefined): void {
+  rememberRefusal(textualToolEndpoints, `${baseUrl}\n${model ?? ""}`, TEXTUAL_TOOL_ENDPOINT_MAX);
+}
+
+/** The prompt protocol for endpoints that reject a native OpenAI tools schema. */
+function formatAvailableFunctionsBlock(tools: LLMToolDefinition[]): string {
+  const toolLines = tools.map(
+    (tool) =>
+      `- ${tool.function.name}: ${tool.function.description}\n  Parameters: ${JSON.stringify(tool.function.parameters)}`,
+  );
+  return `<available_functions>\nYou may call the following functions when appropriate. To invoke a function, include a tool_call block in your response:\n<tool_call>{"name": "function_name", "arguments": {"param_name": param_value}}</tool_call>\n\nAvailable functions:\n${toolLines.join("\n")}\n</available_functions>`;
+}
+
+function appendAvailableFunctionsBlock(
+  messages: ChatCompletionsWireMessage[],
+  tools: LLMToolDefinition[],
+): void {
+  const block = formatAvailableFunctionsBlock(tools);
+  const index = messages.findIndex((message) => message.role === "system" || message.role === "developer");
+  if (index < 0) {
+    messages.unshift({ role: "system", content: block });
+    return;
+  }
+  const message = messages[index]!;
+  const content = message.content;
+  if (typeof content === "string") {
+    messages[index] = { ...message, content: content ? `${content}\n\n${block}` : block };
+  } else if (Array.isArray(content)) {
+    messages[index] = { ...message, content: [...content, { type: "text", text: block }] };
+  } else {
+    messages[index] = { ...message, content: block };
+  }
+}
+
+/**
+ * Switch a Chat Completions body from native tools to the textual protocol: no tools schema/tool_choice, the catalog
+ * appended to the system prompt, and earlier tool rounds retold as plain text so strict local chat templates accept
+ * the follow-up request.
+ */
+function applyTextualToolFallback(body: Record<string, unknown>, tools: LLMToolDefinition[]): void {
+  delete body.tools;
+  delete body.tool_choice;
+  const messages = Array.isArray(body.messages)
+    ? (body.messages as ChatCompletionsWireMessage[])
+    : [];
+  const hasNativeToolRounds = messages.some(
+    (message) =>
+      message.role === "tool" ||
+      (message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0),
+  );
+  const shaped = hasNativeToolRounds
+    ? alternateWireMessageRoles(toolRoleSafeWireMessages(messages))
+    : messages;
+  appendAvailableFunctionsBlock(shaped, tools);
+  body.messages = shaped;
+}
+
+function isLocalToolsSchemaRejection(errorText: string): boolean {
+  const text = errorText.replace(/\\(["'])/gu, "$1");
+  if (/\b(?:invalid request|unsupported settings|bad request)\b/iu.test(text)) return true;
+  const mentionsTools =
+    /\b(?:tools?|tool[_\s-]?calls?|functions?|function[_\s-]?calling|jinja|chat\s+template)\b/iu.test(text);
+  const refusal =
+    /\b(?:not\s+supported|unsupported|invalid|unknown|unexpected|not\s+allowed|disabled|refused|rejected|cannot|can't)\b/iu.test(
+      text,
+    );
+  return mentionsTools && refusal;
+}
+
 /** Variants that are served without reasoning even when their family reasons. */
 const NON_REASONING_VARIANT =
   /(?:^|[-_:.])(?:non-?reasoning|non-?think(?:ing)?|no-?think|instruct|chat|tts|image|embed(?:ding)?|audio|realtime|live)(?:$|[-_:.])/u;
@@ -1224,6 +1302,20 @@ export class OpenAIProvider extends BaseLLMProvider {
     stream: boolean,
     options: ChatOptions,
   ): Promise<Response> {
+    // Studio can open a library without a worker. Only its local adapter needs to be
+    // available here, including when it was selected from a different chat's picker.
+    if (process.env.DSS_GAME_INSTANCE && body.model === "strata-kerberos" && this.isGenericCustomProvider()) {
+      const adapter = new URL("../../../../../../../../tools/strata/service.mjs", import.meta.url);
+      const { ensureStrata } = await import(adapter.href);
+      await ensureStrata({ id: "STRATA", url: this.baseUrl, model: body.model });
+    }
+    const offeredTools = Array.isArray(options.tools) && options.tools.length > 0 ? options.tools : undefined;
+    if (
+      offeredTools &&
+      (options.forceTextualToolCalls === true || endpointUsesTextualTools(this.baseUrl, options.model))
+    ) {
+      applyTextualToolFallback(body, offeredTools);
+    }
     // The messages here are the ones about to go out: shaped for Claude, and retold when this endpoint refused the
     // `tool` role before. Debug mode shows what the model actually reads, not the transcript it came from.
     logDebugOverride(
@@ -1259,6 +1351,29 @@ export class OpenAIProvider extends BaseLLMProvider {
     let response = await send();
     if (response.ok) return response;
     let errorText = await response.text();
+    if (
+      (response.status === 400 || response.status === 422) &&
+      Array.isArray(body.tools) &&
+      body.tools.length > 0 &&
+      offeredTools &&
+      this.isGenericCustomProvider() &&
+      isLocalInferenceBaseUrl(this.baseUrl) &&
+      isLocalToolsSchemaRejection(errorText)
+    ) {
+      // Some local servers (strict chat templates, older adapters) refuse a native tools schema. Retry once with the
+      // textual protocol and remember the endpoint so later turns do not pay the refusal again.
+      logger.warn(
+        "[OpenAI] %s refused the native tools schema; retrying once with textual tool calls",
+        this.chatCompletionsErrorLabel(),
+      );
+      applyTextualToolFallback(body, offeredTools);
+      response = await send();
+      if (response.ok) {
+        rememberEndpointUsesTextualTools(this.baseUrl, options.model);
+        return response;
+      }
+      errorText = await response.text();
+    }
     if (ROLE_ALTERNATION_ERROR.test(errorText) && Array.isArray(body.messages)) {
       const messages = alternateWireMessageRoles(body.messages);
       if (JSON.stringify(messages) !== JSON.stringify(body.messages)) {

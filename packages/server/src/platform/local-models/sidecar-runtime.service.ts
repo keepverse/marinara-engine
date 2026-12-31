@@ -1,5 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { execFileAsync } from "../exec-file-background.js";
 import {
   chmodSync,
   copyFileSync,
@@ -40,8 +39,6 @@ import {
   type RuntimeCapabilities,
 } from "../../services/sidecar/sidecar-runtime-selection.js";
 import { isSidecarSystemLlamaPreferred } from "../../config/runtime-config.js";
-
-const execFileAsync = promisify(execFile);
 
 const RUNTIME_DIR = dataPath(getDataDir(), "sidecarRuntime");
 const CURRENT_RUNTIME_PATH = join(RUNTIME_DIR, "current.json");
@@ -754,7 +751,14 @@ class SidecarRuntimeService {
     try {
       const { stdout } = await execFileAsync(
         "powershell",
-        ["-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"],
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-WindowStyle",
+          "Hidden",
+          "-Command",
+          "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
+        ],
         { timeout: 5_000 },
       );
       return this.parseGpuVendors(stdout);

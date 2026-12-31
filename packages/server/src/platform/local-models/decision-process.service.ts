@@ -13,7 +13,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import type { SidecarDecisionModelInfo } from "@marinara-engine/shared";
 import { runWithRootLogContext } from "../../lib/log-context.js";
 import { logger } from "../../lib/logger.js";
@@ -733,7 +733,7 @@ export function ggufLaunch(
       args: [
         install.script,
         "--model",
-        join(modelPath, ".."),
+        /\\/.test(modelPath) ? win32.dirname(modelPath) : posix.dirname(modelPath),
         "--port",
         String(port),
         "--variant",

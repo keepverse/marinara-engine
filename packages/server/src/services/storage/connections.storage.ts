@@ -1,3 +1,4 @@
+import { studioConnectionKey } from "./studio-connection-key.js";
 import { eq, desc, and, ne } from "../../db/file-query.js";
 import type { DB } from "../../db/connection.js";
 import { apiConnections, chats, connectionAccounts } from "../../db/schema/index.js";
@@ -559,6 +560,8 @@ export function createConnectionsStorage(db: DB) {
   ) => {
     await syncAccountBudget(db, row);
     const keyed = withDecryptedKey(row);
+    const linked = await studioConnectionKey(row);
+    if (linked !== undefined) keyed.apiKey = linked;
     // A decision Model speaks the protocol of its Connection's vendor (resolveDecisionConnection).
     if (row.provider !== "decision" || !row.accountId) return keyed;
     const account = await getConnectionAccount(db, row.accountId);

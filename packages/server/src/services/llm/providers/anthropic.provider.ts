@@ -31,6 +31,7 @@ import { debugJson, logger, logDebugOverride } from "../../../lib/logger.js";
 import { isDebugAgentsEnabled } from "../../../config/runtime-config.js";
 import { resolveThinkingHeadroom } from "../../generation/output-token-limits.js";
 import { isRecord, parseJsonRecord } from "../../../utils/large-json.js";
+import { parseTextualToolCalls, stripTextualToolCalls } from "../textual-tool-call-parser.js";
 
 const DEFAULT_CACHING_AT_DEPTH = 5;
 
@@ -528,8 +529,21 @@ export class AnthropicProvider extends BaseLLMProvider {
   }
 
   async chatComplete(messages: ChatMessage[], options: ChatOptions): Promise<ChatCompletionResult> {
-    if (this.shouldSuppressModelParameters(options) || !options.tools?.length)
-      return super.chatComplete(messages, options);
+    if (this.shouldSuppressModelParameters(options) || !options.tools?.length || options.forceTextualToolCalls) {
+      const result = await super.chatComplete(messages, options);
+      if (options.forceTextualToolCalls && options.tools?.length && result.content) {
+        const toolCalls = parseTextualToolCalls(result.content, options.tools);
+        if (toolCalls.length) {
+          return {
+            ...result,
+            content: stripTextualToolCalls(result.content, options.tools) || null,
+            toolCalls,
+            finishReason: "tool_calls",
+          };
+        }
+      }
+      return result;
+    }
 
     const configuredMaxTokens = this.applyMaxTokensCap(options.maxTokens ?? 4096);
     const contextFit = this.fitMessagesToContext(messages, { ...options, maxTokens: configuredMaxTokens });
@@ -566,7 +580,7 @@ export class AnthropicProvider extends BaseLLMProvider {
       ...(this.shouldSendParameter(options, "maxTokens") ? { max_tokens: maxTokens } : {}),
       ...(systemField !== undefined ? { system: systemField } : {}),
       messages: applyCacheControlToPayloadMessage(formattedMessages, cacheControlMessageIndex, cacheControl),
-      tools: formatAnthropicTools(options.tools),
+      ...(options.forceTextualToolCalls ? {} : { tools: formatAnthropicTools(options.tools) }),
       stream: useStream,
       ...(this.shouldSendParameter(options, "temperature") && options.temperature !== undefined
         ? { temperature: clampAnthropicTemperature(options.temperature) }
