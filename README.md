@@ -1,5 +1,32 @@
 # 🍝 Marinara Engine
 
+> **Keepverse fork notice.** This repository is the Keepverse fork of
+> [Marinara Engine](https://github.com/Pasta-Devs/Marinara-Engine), pinned
+> to upstream v2.5.4. It keeps Marinara exactly as upstream ships it and
+> adds only a thin LLM seam layer described below; everything after this
+> notice is upstream's own documentation, unchanged. The fork's reason to
+> exist is narrow: Marinara is the LLM-facing frontend, while deterministic
+> game state lives in the Keepverse engine. Fork logic therefore lives in
+> fork-owned files with thin hooks in upstream files, so upstream merges
+> stay cheap and the fork delta stays small (14 files at the time of
+> writing).
+>
+> Fork additions, in brief:
+>
+> - **Keepverse menu proxy** (`services/game/ext/keepverse-menu-proxy.service.ts`):
+>   same-origin loopback proxy from Marinara to the Keepverse server, so the
+>   engine's menu/API surface is reachable at the Marinara origin.
+> - **Studio console auth** (`services/game/god-auth.ts`, `platform/studio-secrets.ts`):
+>   operator-token signing for the studio console lane, with a connection-status
+>   endpoint. Secrets are per-process and never persisted.
+> - **Provider/local-model tweaks**: small adjustments so local model
+>   endpoints (including sidecar/embedding services) behave consistently
+>   behind the Marinara connection layer.
+>
+> No deterministic game logic, FSM, or bundled content packs live in this
+> fork. Game Mode state is owned by Keepverse; Marinara calls it through
+> the seams above.
+
 <h3><b>Fun. Intuitive. Plug-And-Play.</b></h3>
 
 <p>
